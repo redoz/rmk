@@ -9,15 +9,15 @@ use futures::FutureExt;
 #[cfg(feature = "_ble")]
 use trouble_host::prelude::*;
 
-use super::SplitMessage;
+use super::{HeldKeys, SplitMessage};
 use super::driver::{SplitReader, SplitWriter};
 #[cfg(feature = "_ble")]
 use crate::ble_stack::ExtAdvCmds;
 #[cfg(feature = "dfu_split")]
 use crate::dfu::{SPLIT_RESPONSE_CHANNEL, SplitResponse};
 use crate::event::{
-    BatteryStatusEvent, EventSubscriber, KeyboardEvent, LayerChangeEvent, LedIndicatorEvent, PointingEvent,
-    SleepStateEvent, SubscribableEvent, publish_event,
+    BatteryStatusEvent, EventSubscriber, KeyboardEvent, KeyboardEventSource, LayerChangeEvent, LedIndicatorEvent,
+    PointingEvent, SleepStateEvent, SubscribableEvent, publish_event,
 };
 #[cfg(feature = "dfu_split")]
 use crate::event::{DfuCmd, DfuCmdEvent, DfuTarget};
@@ -79,11 +79,16 @@ pub async fn run_rmk_split_peripheral<
 /// The split peripheral instance.
 pub(crate) struct SplitPeripheral<S: SplitWriter + SplitReader> {
     split_driver: S,
+    /// Keys held down, sent again when the central reconnects
+    held_keys: HeldKeys,
 }
 
 impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
     pub(crate) fn new(split_driver: S) -> Self {
-        Self { split_driver }
+        Self {
+            split_driver,
+            held_keys: HeldKeys::default(),
+        }
     }
 
     /// Run the peripheral keyboard service.
@@ -106,6 +111,14 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
         let mut key_sub = KeyboardEvent::subscriber();
         let mut pointing_sub = PointingEvent::subscriber();
         let mut battery_sub = BatteryStatusEvent::subscriber();
+
+        // The central released these when the last session ended.
+        for key_pos in self.held_keys.iter() {
+            self.split_driver
+                .write(&SplitMessage::Key(KeyboardEvent::key(key_pos.row, key_pos.col, true)))
+                .await
+                .ok();
+        }
 
         loop {
             let read_message_to_send = async {
@@ -261,6 +274,13 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                     }
                 },
                 Either::Second(e) => {
+                    if let SplitMessage::Key(KeyboardEvent {
+                        pressed,
+                        source: KeyboardEventSource::Key(key_pos),
+                    }) = e
+                    {
+                        self.held_keys.update(key_pos, pressed);
+                    }
                     debug!("Writing split message {:?} to central", e);
                     self.split_driver.write(&e).await.ok();
                 }

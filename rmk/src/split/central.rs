@@ -21,17 +21,21 @@ pub async fn run_peripheral_manager<S: Read + Write>(
     use super::driver::PeripheralManager;
     use super::serial::SerialSplitDriver;
 
-    let split_serial_driver: SerialSplitDriver<S> = SerialSplitDriver::new(receiver);
-    let peripheral_manager = PeripheralManager::new(
-        split_serial_driver,
-        id,
-        matrix_config,
-        #[cfg(feature = "dfu_split")]
-        policy,
-    );
+    let mut receiver = receiver;
     info!("Running peripheral manager {}", id);
 
-    // A wired peripheral is connected for as long as its manager runs.
-    crate::state::set_peripheral_connected(id, true);
-    peripheral_manager.run().await;
+    // A session ends only on a link that reports losing its peripheral, and the next
+    // one starts as soon as the link carries data again.
+    loop {
+        let peripheral_manager = PeripheralManager::new(
+            SerialSplitDriver::new(&mut receiver),
+            id,
+            matrix_config,
+            #[cfg(feature = "dfu_split")]
+            policy,
+        );
+        crate::state::set_peripheral_connected(id, true);
+        peripheral_manager.run().await;
+        crate::state::set_peripheral_connected(id, false);
+    }
 }

@@ -1,5 +1,6 @@
 use postcard::experimental::max_size::MaxSize;
 use rmk_types::connection::ConnectionStatus;
+use rmk_types::key_position::KeyPos;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "dfu_split")]
 use serde::{Deserializer, Serializer};
@@ -30,6 +31,37 @@ pub struct PeripheralMatrixConfig {
     pub cols: u8,
     pub row_offset: u8,
     pub col_offset: u8,
+}
+
+/// Most keys of one peripheral tracked as held at once. Keys held beyond
+/// this are not restored after the split link was lost.
+const HELD_KEYS_MAX: usize = 32;
+
+/// The keys of one peripheral that are down. Both ends of a split link keep
+/// one, to put the key state right after the link was lost.
+#[derive(Default)]
+pub(crate) struct HeldKeys(heapless::Vec<KeyPos, HELD_KEYS_MAX>);
+
+impl HeldKeys {
+    /// Records a key change. Returns false for a press of a key already held.
+    pub(crate) fn update(&mut self, pos: KeyPos, pressed: bool) -> bool {
+        match (pressed, self.0.iter().position(|&held| held == pos)) {
+            (true, Some(_)) => false,
+            (true, None) => {
+                self.0.push(pos).ok();
+                true
+            }
+            (false, Some(index)) => {
+                self.0.swap_remove(index);
+                true
+            }
+            (false, None) => true,
+        }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = KeyPos> + '_ {
+        self.0.iter().copied()
+    }
 }
 
 /// Message used from central & peripheral communication

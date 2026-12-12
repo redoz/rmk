@@ -3,7 +3,7 @@
 use embassy_futures::select::{Either, select};
 use futures::FutureExt;
 
-use super::{PeripheralMatrixConfig, SplitMessage};
+use super::{HeldKeys, PeripheralMatrixConfig, SplitMessage};
 #[cfg(feature = "dfu_split")]
 use crate::event::DfuCmdEvent;
 use crate::event::{KeyboardEvent, KeyboardEventSource, SubscribableEvent, publish_event, publish_event_async};
@@ -77,6 +77,8 @@ pub(crate) struct PeripheralManager<T: SplitReader + SplitWriter> {
     pub(crate) id: usize,
     /// This peripheral's matrix size and placement in the central's keymap
     matrix_config: PeripheralMatrixConfig,
+    /// Keys this peripheral holds down, released when it disconnects
+    held_keys: HeldKeys,
     #[cfg(feature = "dfu_split")]
     pub(crate) passthrough_crc: crate::crc32::Crc32,
     /// Whether to skip hash comparison and always flash firmware.
@@ -97,6 +99,7 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
         Self {
             transceiver,
             matrix_config,
+            held_keys: HeldKeys::default(),
             id,
             #[cfg(feature = "dfu_split")]
             passthrough_crc: crate::crc32::Crc32::new(),
@@ -124,7 +127,9 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
     ///
     /// The manager receives from the peripheral and publishes input events.
     /// It also syncs the central's `ConnectionStatus` to the peripheral on every
-    /// change as an informational signal
+    /// change as an informational signal.
+    ///
+    /// Returns when the peripheral disconnects, after releasing the keys it held.
     pub(crate) async fn run(mut self) {
         use crate::event::EventSubscriber;
 
@@ -191,6 +196,18 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                         self.handle_proactive_hash(hash).await;
                     }
                     Ok(split_message) => self.process_peripheral_message(split_message).await,
+                    Err(SplitDriverError::Disconnected) => {
+                        // The peripheral cannot report these releases any more.
+                        for key_pos in self.held_keys.iter() {
+                            publish_event_async(KeyboardEvent::key(
+                                key_pos.row + self.matrix_config.row_offset,
+                                key_pos.col + self.matrix_config.col_offset,
+                                false,
+                            ))
+                            .await;
+                        }
+                        return;
+                    }
                     Err(e) => error!("Peripheral message read error: {:?}", e),
                 },
                 #[cfg(feature = "dfu_split")]
@@ -214,7 +231,7 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
     }
 
     /// Process a single message from the peripheral.
-    async fn process_peripheral_message(&self, split_message: SplitMessage) {
+    async fn process_peripheral_message(&mut self, split_message: SplitMessage) {
         trace!("Got message from peripheral: {:?}", split_message);
         match split_message {
             SplitMessage::Key(e) => match e.source {
@@ -222,6 +239,10 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                     // Verify the row/col
                     if key_pos.row >= self.matrix_config.rows || key_pos.col >= self.matrix_config.cols {
                         error!("Invalid peripheral row/col: {} {}", key_pos.row, key_pos.col);
+                        return;
+                    }
+                    // A reconnected peripheral sends the keys it holds again.
+                    if !self.held_keys.update(key_pos, e.pressed) {
                         return;
                     }
                     publish_event_async(KeyboardEvent::key(

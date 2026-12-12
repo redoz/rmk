@@ -1,4 +1,4 @@
-use embedded_io_async::{Read, Write};
+use embedded_io_async::{Error, ErrorKind, Read, Write};
 
 use super::driver::SplitDriverError;
 use crate::split::driver::{SplitReader, SplitWriter};
@@ -32,9 +32,13 @@ impl<S: Read> SplitReader for SerialSplitDriver<S> {
                 .serial
                 .read(&mut self.buffer[self.n_bytes_part..])
                 .await
-                .map_err(|_e| {
+                .map_err(|e| {
                     self.n_bytes_part = 0;
-                    SplitDriverError::SerialError
+                    // A link that can lose its other end, such as a radio, reports it this way.
+                    match e.kind() {
+                        ErrorKind::ConnectionReset => SplitDriverError::Disconnected,
+                        _ => SplitDriverError::SerialError,
+                    }
                 })?;
             if n_bytes == 0 {
                 return Err(SplitDriverError::EmptyMessage);
